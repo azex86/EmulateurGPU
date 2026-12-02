@@ -1,0 +1,10 @@
+/* gpuemu — symboles exportés par libgpuemu_vulkan_layer.so (tout le reste est local,
+   y compris la libstdc++ liée statiquement). */
+{
+  global:
+    vkNegotiateLoaderLayerInterfaceVersion;
+    vkGetInstanceProcAddr;
+    vkGetDeviceProcAddr;
+  local:
+    *;
+};

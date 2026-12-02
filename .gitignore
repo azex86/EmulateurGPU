@@ -1,0 +1,6 @@
+build/
+build-*/
+*.ptx.tmp
+__pycache__/
+.venv/
+third_party/

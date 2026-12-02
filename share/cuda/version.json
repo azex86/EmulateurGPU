@@ -1,0 +1,5 @@
+{
+   "cuda" : { "name" : "CUDA SDK (gpuemu)", "version" : "12.8.0" },
+   "cuda_cudart" : { "name" : "CUDA Runtime (gpuemu)", "version" : "12.8.0" },
+   "cuda_nvcc" : { "name" : "CUDA NVCC (gpuemu, clang)", "version" : "12.8.0" }
+}

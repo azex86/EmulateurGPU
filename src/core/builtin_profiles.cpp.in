@@ -1,0 +1,7 @@
+// Fichier généré par CMake depuis profiles/gpus.json — ne pas modifier.
+namespace gpuemu {
+const char* builtin_profiles_json() {
+  static const char* kJson = R"GPUEMUJSON(@GPUEMU_JSON@)GPUEMUJSON";
+  return kJson;
+}
+}  // namespace gpuemu

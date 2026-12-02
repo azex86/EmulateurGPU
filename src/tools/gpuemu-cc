@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# gpuemu-cc — compilateur CUDA pour gpuemu (substitut de nvcc, basé sur clang).
+#
+# Compile des sources CUDA (.cu) sans SDK NVIDIA : clang génère le PTX, la boîte
+# à outils de substitution (share/gpuemu/cuda) l'emballe dans un fatbin, et
+# l'exécutable est lié au runtime émulé libcudart.so.12.
+# Accepte la plupart des options de nvcc (-arch, -gencode, -Xcompiler, ...) ainsi
+# que les options habituelles de clang/gcc.
+set -euo pipefail
+
+self="$(readlink -f "${BASH_SOURCE[0]}")"
+ROOT="$(cd "$(dirname "$self")/.." && pwd)"
+TOOLKIT="$ROOT/share/gpuemu/cuda"
+LIBDIR="$ROOT/lib/gpuemu/nvidia"
+
+find_clang() {
+  if [[ -n "${GPUEMU_CLANG:-}" ]]; then echo "$GPUEMU_CLANG"; return; fi
+  for c in clang++-22 clang++-21 clang++-20 clang++-19 clang++-18 clang++; do
+    if command -v "$c" >/dev/null 2>&1; then echo "$c"; return; fi
+  done
+  echo "gpuemu-cc : clang++ introuvable (installez clang, ex. « sudo apt install clang »)" >&2
+  exit 1
+}
+
+usage() {
+  cat <<EOF
+gpuemu-cc — compilateur CUDA pour gpuemu (substitut de nvcc)
+
+Usage : gpuemu-cc [options] fichiers.cu|.cpp|.o ... [-o sortie]
+
+Options principales (syntaxe nvcc ou clang) :
+  -arch=sm_XX | --gpu-architecture=sm_XX   architecture cible (défaut : sm_80)
+  -gencode arch=compute_XX,code=sm_XX      idem (plusieurs autorisés)
+  -c / -ptx / -E                           compiler seulement / produire du PTX / préprocesseur
+  -Xcompiler OPTS, --compiler-options OPTS options pour le compilateur hôte
+  -Xlinker OPTS                            options pour l'éditeur de liens
+  --use_fast_math, -O0..-O3, -g, -std=c++17, -I, -D, -L, -l ...
+  --gpuemu-keep                            conserver les fichiers intermédiaires
+  -v                                       afficher les commandes exécutées
+
+Variables : GPUEMU_CLANG (compilateur clang à utiliser), GPUEMU_CC_ARCH (architecture par défaut),
+            GPUEMU_CC_LINEINFO=0 (pas de lignes source dans le PTX ; actives par défaut).
+EOF
+}
+
+CLANG="$(find_clang)"
+archs=()
+args=()
+link=1
+mode_ptx=0
+verbose=0
+keep=0
+has_input=0
+out=""
+std_given=0
+
+add_arch() {
+  local a="$1"
+  a="${a#sm_}"; a="${a#compute_}"; a="${a#lto_}"
+  [[ -n "$a" ]] && archs+=("sm_$a")
+}
+
+while [[ $# -gt 0 ]]; do
+  a="$1"
+  case "$a" in
+    -h|--help) usage; exit 0 ;;
+    --version|-V)
+      # La version annoncée peut être alignée sur celle d'un framework (PyTorch) via GPUEMU_NVCC_VERSION
+      v="${GPUEMU_NVCC_VERSION:-12.8}"
+      echo "nvcc: NVIDIA (R) Cuda compiler driver (substitut gpuemu, basé sur clang)"
+      echo "Cuda compilation tools, release ${v}, V${v}.0"
+      "$CLANG" --version | head -1
+      exit 0 ;;
+    -arch=*|--gpu-architecture=*) add_arch "${a#*=}" ;;
+    -arch|--gpu-architecture) shift; add_arch "$1" ;;
+    --cuda-gpu-arch=*) add_arch "${a#*=}" ;;
+    -gencode=*|--generate-code=*)
+      spec="${a#*=}"; if [[ "$spec" =~ arch=compute_([0-9]+[a-z]?) ]]; then add_arch "${BASH_REMATCH[1]}"; fi ;;
+    -gencode|--generate-code)
+      shift; if [[ "$1" =~ arch=compute_([0-9]+[a-z]?) ]]; then add_arch "${BASH_REMATCH[1]}"; fi ;;
+    -code=*|--gpu-code=*) ;;
+    -code|--gpu-code) shift ;;
+    -Xcompiler|--compiler-options) shift; IFS=',' read -ra xs <<< "$1"; args+=("${xs[@]}") ;;
+    -Xcompiler=*|--compiler-options=*) IFS=',' read -ra xs <<< "${a#*=}"; args+=("${xs[@]}") ;;
+    -Xlinker|--linker-options) shift; args+=("-Wl,$1") ;;
+    -Xlinker=*|--linker-options=*) args+=("-Wl,${a#*=}") ;;
+    -Xptxas|-Xnvlink|-Xfatbin|-Xarchive|-ccbin|--compiler-bindir|--threads|-t|--maxrregcount|-maxrregcount|--default-stream-sync)
+      shift ;;
+    -Xptxas=*|-ccbin=*|--compiler-bindir=*|--threads=*|-maxrregcount=*|--maxrregcount=*) ;;
+    --use_fast_math|-use_fast_math) args+=("-ffast-math" "-fcuda-flush-denormals-to-zero") ;;
+    -G|--device-debug) args+=("-Xarch_device" "-g") ;;
+    -lineinfo|--generate-line-info) ;;  # actif par défaut (voir plus bas)
+    --expt-relaxed-constexpr|--expt-extended-lambda|--extended-lambda|\
+    -Wno-deprecated-gpu-targets|-Wno-deprecated-declarations|--resource-usage|-res-usage|-keep|--keep|-m64|--machine=64|\
+    --display-error-number|--no-display-error-number|-forward-unknown-to-host-compiler|--forward-unknown-to-host-compiler|\
+    --dont-use-profile|-Werror=*) ;;
+    -cudart=*|--cudart=*) ;;
+    -cudart|--cudart) shift ;;
+    -lcudart|-lcudart_static|-lcudadevrt) ;;
+    --default-stream) shift; [[ "$1" == per-thread ]] && args+=("-fgpu-default-stream=per-thread") ;;
+    --default-stream=*) [[ "${a#*=}" == per-thread ]] && args+=("-fgpu-default-stream=per-thread") ;;
+    -rdc=true|--relocatable-device-code=true|-dc|--device-c|-dlink|--device-link)
+      echo "gpuemu-cc : le code device relogeable (-rdc/-dc) n'est pas supporté ; compilez chaque .cu de façon autonome" >&2
+      exit 1 ;;
+    -rdc=false|--relocatable-device-code=false) ;;
+    -ptx|--ptx|-cubin|--cubin) mode_ptx=1; link=0 ;;
+    -c|--compile) link=0; args+=("-c") ;;
+    -E|--preprocess|-M|-MM|-S) link=0; args+=("$a") ;;
+    -x) shift; if [[ "$1" == cu ]]; then args+=("-x" "cuda"); else args+=("-x" "$1"); fi ;;
+    --std|-std) shift; args+=("-std=$1"); std_given=1 ;;
+    -std=*|--std=*) args+=("-std=${a#*=}"); std_given=1 ;;
+    -o|--output-file) shift; out="$1" ;;
+    -o*) out="${a#-o}" ;;
+    --output-file=*) out="${a#*=}" ;;
+    -v|--verbose) verbose=1 ;;
+    --gpuemu-keep) keep=1 ;;
+    --dryrun) verbose=1 ;;
+    -shared|--shared) args+=("-shared" "-fPIC") ;;
+    -lib|--lib) echo "gpuemu-cc : -lib non supporté, utilisez ar" >&2; exit 1 ;;
+    --diag-suppress|-diag-suppress|--diag_suppress) shift ;;
+    --diag-suppress=*|-diag-suppress=*|--diag_suppress=*) ;;
+    -*) args+=("$a") ;;
+    *) args+=("$a"); has_input=1 ;;
+  esac
+  shift
+done
+
+if [[ $has_input -eq 0 ]]; then usage >&2; exit 1; fi
+if [[ ${#archs[@]} -eq 0 ]]; then archs=("${GPUEMU_CC_ARCH:-sm_80}"); fi
+# Une seule architecture suffit : gpuemu exécute le PTX quelle que soit la cible
+arch="${archs[-1]}"
+
+# CCCL (Thrust / CUB / libcu++, en-têtes seuls, Apache-2.0) : fourni par la wheel nvidia-cuda-cccl
+# ou désigné par GPUEMU_CCCL_INCLUDE ; placé après nos en-têtes.
+cccl=()
+if [[ -n "${GPUEMU_CCCL_INCLUDE:-}" && -d "$GPUEMU_CCCL_INCLUDE/thrust" ]]; then cccl=("-isystem" "$GPUEMU_CCCL_INCLUDE");
+elif [[ -d "$ROOT/share/gpuemu/cccl/thrust" ]]; then cccl=("-isystem" "$ROOT/share/gpuemu/cccl"); fi
+
+# Lignes source dans le PTX (.loc) : les erreurs du moteur (accès illégal, trap, assert,
+# GPUEMU_MEMCHECK) indiquent alors « fichier.cu:ligne ». Côté device seulement.
+lineinfo=()
+[[ "${GPUEMU_CC_LINEINFO:-1}" != 0 ]] && lineinfo=("-Xarch_device" "-gline-tables-only")
+
+cmd=("$CLANG" "--cuda-path=$TOOLKIT" "-nocudainc" "-nocudalib" "--cuda-gpu-arch=$arch" "${lineinfo[@]}"
+     "-I$TOOLKIT/include" "${cccl[@]}" "-include" "gpuemu_cuda_wrapper.h"
+     "-Wno-unknown-cuda-version" "-Wno-unused-command-line-argument")
+[[ $std_given -eq 0 ]] && cmd+=("-std=c++17")
+[[ $keep -eq 1 ]] && cmd+=("-save-temps")
+if [[ $mode_ptx -eq 1 ]]; then
+  cmd+=("--cuda-device-only" "-S")
+  [[ -z "$out" ]] && out=""
+fi
+cmd+=("${args[@]}")
+[[ -n "$out" ]] && cmd+=("-o" "$out")
+if [[ $link -eq 1 ]]; then
+  cmd+=("-L$LIBDIR" "-Wl,-rpath,$LIBDIR" "-lcudart" "-ldl" "-lpthread" "-lrt")
+fi
+if [[ $verbose -eq 1 ]]; then printf '%q ' "${cmd[@]}" >&2; echo >&2; fi
+exec "${cmd[@]}"

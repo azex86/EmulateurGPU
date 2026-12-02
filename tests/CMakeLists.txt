@@ -1,0 +1,6 @@
+# Tests de gpuemu (ctest)
+foreach(d nvml hip cuda)
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${d}/CMakeLists.txt)
+    add_subdirectory(${d})
+  endif()
+endforeach()

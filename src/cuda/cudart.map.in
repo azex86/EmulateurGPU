@@ -1,0 +1,8 @@
+/* Script de versions : symboles exportés sous le nœud du vrai runtime (@libcudart.so.N) */
+@GPUEMU_CUDART_SONAME@ {
+  global:
+    cuda*;
+    __cuda*;
+  local:
+    *;
+};

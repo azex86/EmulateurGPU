@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+# gpuemu-hipcc — compilateur HIP pour gpuemu (sans ROCm)
+#
+# Compile des sources HIP (.hip, .cpp, .cu...) en exécutables liés à la
+# libamdhip64 émulée de gpuemu. Les noyaux sont compilés en PTX (clang, cible
+# nvptx64 sm_80) puis embarqués dans l'objet hôte : à l'exécution, le runtime HIP
+# de gpuemu les fait tourner sur le CPU avec le moteur PTX.
+#
+# Pour chaque source HIP :
+#   1. passe device : clang -x cuda --cuda-device-only ... -S  -> fichier .ptx
+#   2. passe hôte   : clang -x hip --offload-host-only -fcuda-include-gpubinary f.ptx -> .o
+#      (le code généré appelle __hipRegisterFatBinary / __hipRegisterFunction /
+#       __hipPushCallConfiguration / hipLaunchKernel de NOTRE runtime)
+#   3. édition de liens : -L<stage>/lib/gpuemu/amd -lamdhip64 -Wl,-rpath,...
+#
+# Particularité : dans le code device, warpSize vaut 32 (warps du moteur PTX).
+#
+# Options propres : --gpuemu-verbose (ou -v), --gpuemu-keep (garde les .ptx),
+#                   --gpuemu-ptx (s'arrête au PTX, écrit dans -o ou <src>.ptx).
+# Variables : GPUEMU_CLANG (compilateur clang++), GPUEMU_HIPCC_VERBOSE=1, GPUEMU_HIPCC_KEEP=1.
+set -euo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+BINDIR="$(dirname "$SELF")"
+# Installé dans <préfixe>/bin ; un lien « hipcc » peut aussi exister dans <préfixe>/lib/gpuemu/bin
+PREFIX="$(cd "$BINDIR/.." && pwd)"
+HIP_INC="${GPUEMU_HIP_INCLUDE:-$PREFIX/share/gpuemu/hip/include}"
+HIP_LIB="${GPUEMU_HIP_LIBDIR:-$PREFIX/lib/gpuemu/amd}"
+HIP_VERSION_STR="7.1.52801-gpuemu"
+
+die() { echo "gpuemu-hipcc: erreur : $*" >&2; exit 1; }
+warn() { echo "gpuemu-hipcc: avertissement : $*" >&2; }
+
+find_clang() {
+  if [[ -n "${GPUEMU_CLANG:-}" ]]; then echo "$GPUEMU_CLANG"; return; fi
+  local c
+  for c in clang++-22 clang++-23 clang++-21 clang++-20 clang++-19 clang++; do
+    if command -v "$c" >/dev/null 2>&1; then echo "$c"; return; fi
+  done
+  die "clang++ introuvable (définissez GPUEMU_CLANG)"
+}
+CLANGXX="$(find_clang)"
+CLANGC="${CLANGXX/clang++/clang}"
+command -v "$CLANGC" >/dev/null 2>&1 || CLANGC="$CLANGXX"
+
+[[ -d "$HIP_INC/hip" ]] || die "en-têtes HIP introuvables dans $HIP_INC"
+
+VERBOSE="${GPUEMU_HIPCC_VERBOSE:-0}"
+KEEP="${GPUEMU_HIPCC_KEEP:-0}"
+
+# --- Analyse des arguments ----------------------------------------------------
+declare -a SRC_HIP=() SRC_C=() SRC_CXX=() LINK_IN=()
+declare -a COMMON=() HOSTONLY=() LINKONLY=() DEVONLY=()
+OUT=""
+MODE="link"        # link | compile | ptx | preprocess | asm
+LANG_OVERRIDE=""   # vide | hip | c++ | c
+HAS_OPT=0
+SHOW_VERSION=0
+
+add_source() {
+  local f="$1"
+  case "$LANG_OVERRIDE" in
+    hip|cuda) SRC_HIP+=("$f"); return ;;
+    c++) SRC_CXX+=("$f"); return ;;
+    c) SRC_C+=("$f"); return ;;
+  esac
+  case "$f" in
+    *.hip|*.cu|*.cpp|*.cc|*.cxx|*.C|*.c++|*.hpp) SRC_HIP+=("$f") ;;
+    *.c) SRC_C+=("$f") ;;
+    *) LINK_IN+=("$f") ;;
+  esac
+}
+
+ARGS=("$@")
+i=0
+n=${#ARGS[@]}
+# take : consomme l'argument suivant dans $V (pas de sous-shell : i doit avancer)
+take() { i=$((i + 1)); [[ $i -lt $n ]] || die "argument manquant après ${ARGS[$((i - 1))]}"; V="${ARGS[$i]}"; }
+while [[ $i -lt $n ]]; do
+  a="${ARGS[$i]}"
+  case "$a" in
+    --version) SHOW_VERSION=1 ;;
+    -v|--verbose|--gpuemu-verbose) VERBOSE=1 ;;
+    --gpuemu-keep|-save-temps|--save-temps) KEEP=1 ;;
+    --gpuemu-ptx) MODE="ptx" ;;
+    -c) MODE="compile" ;;
+    -E) MODE="preprocess" ;;
+    -S) MODE="asm" ;;
+    -o) take; OUT="$V" ;;
+    -o*) OUT="${a#-o}" ;;
+    -x) take; v="$V"; case "$v" in hip|cuda) LANG_OVERRIDE=hip ;; c++) LANG_OVERRIDE=c++ ;; c) LANG_OVERRIDE=c ;; none) LANG_OVERRIDE="" ;; *) LANG_OVERRIDE="$v" ;; esac ;;
+    # Options AMD/ROCm sans objet pour gpuemu
+    --offload-arch=*|--amdgpu-target=*|--cuda-gpu-arch=*|--rocm-path=*|--hip-path=*|--hip-device-lib-path=*|\
+    -fhip-new-launch-api|-fno-hip-new-launch-api|--hip-link|-fno-gpu-rdc|-munsafe-fp-atomics|-mno-unsafe-fp-atomics|\
+    -mcumode|-mno-cumode|-mwavefrontsize64|-mno-wavefrontsize64|-fgpu-flush-denormals-to-zero|-fno-gpu-flush-denormals-to-zero|\
+    --offload-compress|--no-offload-compress|-fhip-fp32-correctly-rounded-divide-sqrt|-fno-hip-fp32-correctly-rounded-divide-sqrt|\
+    --offload-new-driver|--no-offload-new-driver|-nogpulib|-nogpuinc)
+      ;;
+    --offload-arch|--amdgpu-target) take ;;
+    -fgpu-rdc) warn "-fgpu-rdc (compilation séparée du code device) n'est pas prise en charge : ignoré" ;;
+    # Options communes aux deux passes
+    -I|-D|-U|-include|-isystem|-iquote|-idirafter|-imacros) take; v="$V"; COMMON+=("$a" "$v") ;;
+    -I*|-D*|-U*|-std=*|-ffast-math|-fno-fast-math|-ffp-contract=*|-funsafe-math-optimizations|-w|-pedantic|-W[a-zA-Z]*)
+      [[ "$a" == -Wl,* || "$a" == -Wa,* || "$a" == -Wp,* ]] && { LINKONLY+=("$a"); i=$((i + 1)); continue; }
+      COMMON+=("$a") ;;
+    -O*) HAS_OPT=1; COMMON+=("$a") ;;
+    -Xclang|-mllvm) take; v="$V"; COMMON+=("$a" "$v") ;;
+    # Édition de liens
+    -L|-l) take; v="$V"; LINKONLY+=("$a" "$v") ;;
+    -L*|-l*|-shared|-static|-static-libgcc|-static-libstdc++|-rdynamic|-Wl,*|-nostdlib|-pie|-no-pie) LINKONLY+=("$a") ;;
+    -Xlinker) take; v="$V"; LINKONLY+=("$a" "$v") ;;
+    -pthread|-fopenmp*|-fsanitize=*) HOSTONLY+=("$a"); LINKONLY+=("$a") ;;
+    # Dépendances (passe hôte uniquement)
+    -MF|-MT|-MQ) take; v="$V"; HOSTONLY+=("$a" "$v") ;;
+    -M|-MM|-MD|-MMD|-MP|-MG) HOSTONLY+=("$a") ;;
+    # Autres options : passe hôte (et édition de liens pour -m*, -g)
+    -g*|-m*|-f*) HOSTONLY+=("$a") ;;
+    -*) HOSTONLY+=("$a") ;;
+    *) add_source "$a" ;;
+  esac
+  i=$((i + 1))
+done
+
+if [[ $SHOW_VERSION -eq 1 ]]; then
+  echo "HIP version: $HIP_VERSION_STR"
+  "$CLANGXX" --version
+  echo "gpuemu-hipcc : HIP -> PTX (moteur CPU gpuemu), en-têtes : $HIP_INC"
+  exit 0
+fi
+
+NSRC=$(( ${#SRC_HIP[@]} + ${#SRC_C[@]} + ${#SRC_CXX[@]} ))
+if [[ $NSRC -eq 0 && ${#LINK_IN[@]} -eq 0 ]]; then
+  die "aucun fichier d'entrée"
+fi
+if [[ "$MODE" != "link" && -n "$OUT" && $NSRC -gt 1 ]]; then
+  die "-o avec -c/-S/-E/--gpuemu-ptx et plusieurs sources"
+fi
+
+run() {
+  if [[ "$VERBOSE" == "1" ]]; then printf '%q ' "$@" >&2; echo >&2; fi
+  "$@"
+}
+
+TMPDIR_HIP="$(mktemp -d "${TMPDIR:-/tmp}/gpuemu-hipcc.XXXXXX")"
+cleanup() { [[ "$KEEP" == "1" ]] || rm -rf "$TMPDIR_HIP"; }
+trap cleanup EXIT
+
+DEVICE_OPT=()
+[[ $HAS_OPT -eq 1 ]] || DEVICE_OPT=(-O3)   # comme hipcc : code device optimisé par défaut
+
+DEVICE_FLAGS=(
+  -x cuda --cuda-device-only --cuda-gpu-arch=sm_80 -nocudainc -nocudalib
+  -Xclang -target-sdk-version=12.4 -Xclang -target-feature -Xclang +ptx80
+  -D__HIP_DEVICE_COMPILE__=1 -D__HIP__=1 -D__HIPCC__=1 -D__HIP_PLATFORM_AMD__=1 -U__CUDA_ARCH__
+  -Wno-unknown-cuda-version
+  -I"$HIP_INC" -include hip/hip_runtime.h
+)
+HOST_FLAGS=(
+  -x hip --offload-host-only -nogpuinc -nogpulib --no-offload-new-driver
+  -D__HIP_PLATFORM_AMD__=1
+  -I"$HIP_INC" -include hip/hip_runtime.h
+)
+
+# Passe device : source -> PTX (terminé par un octet nul pour l'embarquement)
+compile_ptx() {
+  local src="$1" ptx="$2"
+  run "$CLANGXX" "${DEVICE_FLAGS[@]}" "${DEVICE_OPT[@]}" "${COMMON[@]}" "${DEVONLY[@]}" -S "$src" -o "$ptx"
+}
+
+compile_hip() {
+  local src="$1" obj="$2"
+  local base
+  base="$(basename "$src")"
+  local ptx="$TMPDIR_HIP/${base%.*}.$$.$RANDOM.ptx"
+  compile_ptx "$src" "$ptx"
+  local bin="$ptx.bin"
+  cat "$ptx" > "$bin"
+  printf '\0' >> "$bin"
+  [[ "$KEEP" == "1" ]] && cp "$ptx" "${obj%.o}.ptx" 2>/dev/null || true
+  run "$CLANGXX" "${HOST_FLAGS[@]}" -Xclang -fcuda-include-gpubinary -Xclang "$bin" \
+    "${COMMON[@]}" "${HOSTONLY[@]}" -c "$src" -o "$obj"
+}
+
+compile_plain() {
+  local lang="$1" src="$2" obj="$3"
+  if [[ "$lang" == "c" ]]; then
+    run "$CLANGC" -x c -I"$HIP_INC" -D__HIP_PLATFORM_AMD__=1 "${COMMON[@]}" "${HOSTONLY[@]}" -c "$src" -o "$obj"
+  else
+    run "$CLANGXX" -x c++ -I"$HIP_INC" -D__HIP_PLATFORM_AMD__=1 "${COMMON[@]}" "${HOSTONLY[@]}" -c "$src" -o "$obj"
+  fi
+}
+
+obj_name() {
+  local src="$1"
+  local b
+  b="$(basename "$src")"
+  echo "${b%.*}.o"
+}
+
+# --- Modes particuliers --------------------------------------------------------
+if [[ "$MODE" == "ptx" ]]; then
+  for s in "${SRC_HIP[@]}"; do
+    b="$(basename "$s")"
+    compile_ptx "$s" "${OUT:-${b%.*}.ptx}"
+  done
+  exit 0
+fi
+if [[ "$MODE" == "preprocess" ]]; then
+  for s in "${SRC_HIP[@]}"; do
+    run "$CLANGXX" "${HOST_FLAGS[@]}" "${COMMON[@]}" "${HOSTONLY[@]}" -E "$s" ${OUT:+-o "$OUT"}
+  done
+  exit 0
+fi
+if [[ "$MODE" == "asm" ]]; then
+  for s in "${SRC_HIP[@]}"; do
+    b="$(basename "$s")"
+    o="${OUT:-${b%.*}.s}"
+    ptx="$TMPDIR_HIP/${b%.*}.ptx"
+    compile_ptx "$s" "$ptx"
+    printf '\0' >> "$ptx"
+    run "$CLANGXX" "${HOST_FLAGS[@]}" -Xclang -fcuda-include-gpubinary -Xclang "$ptx" "${COMMON[@]}" "${HOSTONLY[@]}" -S "$s" -o "$o"
+  done
+  exit 0
+fi
+
+# --- Compilation ------------------------------------------------------------------
+declare -a OBJS=()
+for s in "${SRC_HIP[@]}"; do
+  if [[ "$MODE" == "compile" ]]; then o="${OUT:-$(obj_name "$s")}"; else o="$TMPDIR_HIP/$(obj_name "$s").$RANDOM.o"; fi
+  compile_hip "$s" "$o"
+  OBJS+=("$o")
+done
+for s in "${SRC_CXX[@]}"; do
+  if [[ "$MODE" == "compile" ]]; then o="${OUT:-$(obj_name "$s")}"; else o="$TMPDIR_HIP/$(obj_name "$s").$RANDOM.o"; fi
+  compile_plain c++ "$s" "$o"
+  OBJS+=("$o")
+done
+for s in "${SRC_C[@]}"; do
+  if [[ "$MODE" == "compile" ]]; then o="${OUT:-$(obj_name "$s")}"; else o="$TMPDIR_HIP/$(obj_name "$s").$RANDOM.o"; fi
+  compile_plain c "$s" "$o"
+  OBJS+=("$o")
+done
+
+[[ "$MODE" == "compile" ]] && exit 0
+
+# --- Édition de liens -------------------------------------------------------------
+[[ -e "$HIP_LIB/libamdhip64.so" || -e "$HIP_LIB/libamdhip64.so.7" ]] || die "libamdhip64 introuvable dans $HIP_LIB"
+run "$CLANGXX" "${OBJS[@]}" "${LINK_IN[@]}" "${HOSTONLY[@]}" "${LINKONLY[@]}" \
+  -L"$HIP_LIB" -lamdhip64 -Wl,-rpath,"$HIP_LIB" -o "${OUT:-a.out}"

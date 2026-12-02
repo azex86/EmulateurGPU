@@ -1,0 +1,8 @@
+/* gpuemu — libnvidia-ml.so.1 : seuls les points d'entrée NVML sont exportés
+   (version anonyme : aucun symbole versionné, comme le vrai pilote). */
+{
+  global:
+    nvml*;
+  local:
+    *;
+};

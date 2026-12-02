@@ -1,0 +1,17 @@
+#!/bin/sh
+# gpuemu — « ptxas » de substitution : gpuemu exécute directement le PTX,
+# le « cubin » produit est donc simplement une copie du PTX d'entrée.
+out=""; in=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --version|-V) echo "ptxas: gpuemu (substitut de NVIDIA ptxas)"; echo "Cuda compilation tools, release 12.8, V12.8.0"; exit 0 ;;
+    -o|--output-file) out="$2"; shift ;;
+    --output-file=*) out="${1#--output-file=}" ;;
+    --gpu-name|-arch|--opt-level|-maxrregcount|--maxrregcount) shift ;;
+    -*) ;;
+    *) in="$1" ;;
+  esac
+  shift
+done
+[ -n "$in" ] && [ -n "$out" ] || { echo "ptxas (gpuemu) : usage : ptxas [options] -o sortie entree.ptx" >&2; exit 1; }
+exec cp "$in" "$out"
