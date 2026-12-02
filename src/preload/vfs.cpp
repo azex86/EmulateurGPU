@@ -99,6 +99,7 @@ bool build_index(Index& ix) {
     v.next_sibling = par.first_child;
     par.first_child = idx;
     if (n.type == fakefs::NodeType::CharDev) par.has_dev_child = true;
+    if (n.type == fakefs::NodeType::Hidden) par.has_hidden_child = true;
     // Un dossier est « fusionné » si son parent l'est, qu'il existe réellement
     // comme dossier (pas un lien) et qu'il n'est pas marqué « remplacer ».
     if (n.type == fakefs::NodeType::Dir && par.merge && !n.replace) v.merge = rawio::is_dir(v.path, /*follow=*/false);
@@ -140,6 +141,7 @@ bool do_init() {
     delete ix;
     return false;
   }
+  ix->hidden_root = ix->root + "/.gpuemu-hidden";  // jamais créé
   if (!build_index(*ix)) {
     delete ix;
     return false;
@@ -278,6 +280,9 @@ Cls classify_abs(const char* abs, Xlat& x) {
       continue;
     }
     // Premier composant émulé : le reste est résolu par le noyau dans l'arbre factice.
+    // Entrée masquée : chemin sous un dossier inexistant de l'arbre factice, donc
+    // ENOENT pour toute opération (y compris création de fichier ou de dossier).
+    const std::string& base = v.type() == fakefs::NodeType::Hidden ? ix.hidden_root : ix.root;
     const char* tail = p;
     bool tail_empty = true;
     for (const char* t = tail; *t; t++)
@@ -286,10 +291,10 @@ Cls classify_abs(const char* abs, Xlat& x) {
         break;
       }
     const size_t tl = strlen(tail);
-    if (ix.root.size() + nl + tl + 1 > sizeof x.buf) return x.cls = C_PASS;
-    memcpy(x.buf, ix.root.data(), ix.root.size());
-    memcpy(x.buf + ix.root.size(), cur, nl);
-    memcpy(x.buf + ix.root.size() + nl, tail, tl + 1);
+    if (base.size() + nl + tl + 1 > sizeof x.buf) return x.cls = C_PASS;
+    memcpy(x.buf, base.data(), base.size());
+    memcpy(x.buf + base.size(), cur, nl);
+    memcpy(x.buf + base.size() + nl, tail, tl + 1);
     x.cls = C_FAKE;
     x.node = idx;
     x.tail_empty = tail_empty;

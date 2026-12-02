@@ -137,6 +137,7 @@ struct EnvOpts {
   int threads = 0;
   bool toolkit = false;
   bool no_preload = false;
+  bool show_host_gpus = false;
   std::string log;
 };
 
@@ -158,6 +159,7 @@ int parse_env_opts(int argc, char** argv, EnvOpts& o, bool stop_at_positional) {
     if ((v = val("--log")) != "\x01") { o.log = v; continue; }
     if (a == "--toolkit") { o.toolkit = true; continue; }
     if (a == "--no-sysfs") { o.no_preload = true; continue; }
+    if (a == "--show-host-gpus") { o.show_host_gpus = true; continue; }
     if (stop_at_positional || a[0] != '-') break;
     fprintf(stderr, "option inconnue : %s\n", a.c_str());
     return -1;
@@ -219,6 +221,7 @@ bool build_env(const EnvOpts& o, std::vector<std::pair<std::string, std::string>
   env.push_back({"GPUEMU_ACTIVE", "1"});
   if (o.threads > 0) env.push_back({"GPUEMU_THREADS", std::to_string(o.threads)});
   if (!o.log.empty()) env.push_back({"GPUEMU_LOG", o.log});
+  if (o.show_host_gpus) env.push_back({"GPUEMU_HOST_GPUS", "show"});
   std::string libs = root + "/lib/gpuemu/nvidia:" + root + "/lib/gpuemu/amd:" + root + "/lib/gpuemu/opencl";
   env.push_back({"LD_LIBRARY_PATH", prepend(libs, "LD_LIBRARY_PATH")});
   std::string path = root + "/lib/gpuemu/bin:" + root + "/bin";
@@ -496,6 +499,8 @@ void usage() {
   printf("  --threads N    nombre de threads CPU utilisés pour exécuter les noyaux\n");
   printf("  --toolkit      expose aussi la boîte à outils CUDA de gpuemu (nvcc, CUDA_HOME)\n");
   printf("  --no-sysfs     n'injecte pas la bibliothèque de simulation sysfs/procfs (LD_PRELOAD)\n");
+  printf("  --show-host-gpus  laisse visibles les vrais GPU (nœuds /dev/dri/renderD*, fiches PCI) ;\n");
+  printf("                 par défaut seuls les GPU émulés apparaissent (les nœuds d'affichage cardN restent)\n");
   printf("  --log NIVEAU   journalisation : error, warn, info, debug, trace\n\n");
   printf("Compilation : gpuemu-cc (CUDA, compatible nvcc), gpuemu-hipcc (HIP). OpenCL : à l'exécution.\n");
 }

@@ -19,7 +19,7 @@ gpuemu enable rtx4090 --bashrc                 # activation persistante (tous le
 
 | Couche | Composant gpuemu | Ce qui fonctionne |
 |---|---|---|
-| Matériel | `libgpuemu_preload.so` (LD_PRELOAD) | `lspci -vv -k`, `/sys/bus/pci`, `/sys/class/drm` (+ hwmon), topologie KFD, `/dev/nvidia*`, `/dev/dri/*`, `/dev/kfd`, `/proc/driver/nvidia/*`, libdrm. Les vrais périphériques restent visibles. |
+| Matériel | `libgpuemu_preload.so` (LD_PRELOAD) | `lspci -vv -k`, `/sys/bus/pci`, `/sys/class/drm` (+ hwmon), topologie KFD, `/dev/nvidia*`, `/dev/dri/*`, `/dev/kfd`, `/proc/driver/nvidia/*`, libdrm. Les vrais GPU sont masqués (voir ci-dessous). |
 | NVIDIA | `libcuda.so.1`, `libcudart.so.12` et `.13`, `libnvidia-ml.so.1`, `nvidia-smi` | API driver et runtime CUDA 12 et 13 (ABI CUDA 13 : `cudaDeviceProp` 13, `__cudaGetKernel`, bibliothèques `cudaLibrary*`), mémoire, modules PTX/fatbin (LZ4, ZSTD), lancements, flux, événements, occupation, mémoire virtuelle, `CUDA_VISIBLE_DEVICES`. NVML complète (413 symboles), `nvidia-smi` (tableau, `-L`, `-q`, `--query-gpu`, `topo`, `dmon`…). |
 | PyTorch | crochet Python (`sitecustomize`) + extension ATen | `torch.cuda.*` (propriétés exactes du modèle, mémoire, flux, événements, générateurs), entraînement, AMP, `torch.compile` (Inductor → Triton, y compris `mode="reduce-overhead"`), graphes CUDA (`torch.cuda.graph`), extensions C++/CUDA (`torch.utils.cpp_extension`), entraînement distribué (DDP, FSDP2) avec le backend NCCL. Voir ci-dessous. |
 | NCCL | `libnccl.so.2` | Collectives entre processus (un par GPU émulé) via la mémoire partagée : all_reduce, broadcast, reduce, all_gather, reduce_scatter, all_to_all, gather, scatter, send/recv, groupes, `ncclCommSplit`. |
@@ -31,6 +31,17 @@ gpuemu enable rtx4090 --bashrc                 # activation persistante (tous le
 Chaque GPU émulé a une identité stable partagée par toutes les couches (UUID, numéro de
 série, adresse PCI choisie pour ne pas entrer en conflit avec le vrai matériel) : le
 même UUID est vu par `nvidia-smi -L`, `torch.cuda.get_device_properties()` et Vulkan.
+
+**Vrais GPU de la machine.** Par défaut, seuls les GPU émulés sont visibles : CUDA,
+NVML, OpenCL et Vulkan n'exposent qu'eux, et le faux sysfs masque les nœuds de rendu
+DRM (`/dev/dri/renderD*`), leurs liens `by-path` et les fiches PCI des vrais GPU. Les
+GPU émulés prennent leur place à partir de `renderD128`, comme sur une machine qui ne
+posséderait qu'eux : une application qui cherche VA-API, EGL ou un nœud de rendu ne
+tombe donc pas sur le vrai GPU. Les nœuds d'affichage réels (`/dev/dri/cardN`) restent
+visibles, car le compositeur et les outils KMS (capture d'écran…) en ont besoin.
+`gpuemu run --show-host-gpus` (ou `GPUEMU_HOST_GPUS=show`) garde les vrais GPU
+visibles à côté des GPU émulés. Limite : une application X11/Wayland qui reçoit du
+serveur graphique un descripteur déjà ouvert (DRI3) atteint toujours le vrai GPU.
 
 ## PyTorch
 
@@ -235,6 +246,7 @@ PCI, nombre de SM/CU, horloges, mémoire et bande passante, caches, limites mat�
 | `GPUEMU_NVIDIA_DRIVER`, `GPUEMU_CUDA_DRIVER_VERSION` | versions de pilote annoncées |
 | `GPUEMU_TORCH_*` | voir la section PyTorch |
 | `GPUEMU_VULKAN_DISABLE`, `GPUEMU_VULKAN_SHOW_REAL` | désactiver la couche Vulkan / garder les vrais GPU visibles |
+| `GPUEMU_HOST_GPUS` | `hide` (défaut) : nœuds de rendu et fiches PCI des vrais GPU masqués ; `show` : visibles (`--show-host-gpus`) |
 | `GPUEMU_DISABLE` | `1` : désactive toute émulation |
 
 `gpuemu env --gpu SPEC` affiche les variables positionnées par `gpuemu run`
@@ -281,7 +293,7 @@ tests/run_all.sh build cuda torch      # seulement certaines suites
 | `cuda` (27) | programmes CUDA compilés avec gpuemu-cc : requêtes, noyaux, API driver, multi-GPU, graphes, erreurs, memcheck, racecheck |
 | `hip` (12) | HIP, `rocm-smi` / `amd-smi` |
 | `opencl` (16) | API, compilation, atomiques, printf, réductions, sur 3 fabricants |
-| `preload` (67) | sysfs / procfs / dev / libdrm |
+| `preload` (75) | sysfs / procfs / dev / libdrm, masquage des vrais GPU |
 | `vulkan` (16) | identité, capacités réelles de lavapipe, calcul, ncnn |
 | `torch` (6) | entraînement CNN (identique au CPU), 25 groupes d'opérateurs, Triton/`torch.compile`, extension CUDA, graphes CUDA, distribué NCCL (collectives, DDP, FSDP2 sur 2 processus) |
 

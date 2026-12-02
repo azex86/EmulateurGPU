@@ -99,6 +99,12 @@ State* build_state() {
     std::string t = read_config_value("threads");
     if (!t.empty()) c.worker_threads = atoi(t.c_str());
   }
+  {
+    std::string hg = env_str("GPUEMU_HOST_GPUS");
+    if (hg.empty() && env_long("GPUEMU_IGNORE_CONFIG", 0) == 0) hg = read_config_value("host_gpus");
+    if (hg == "show") c.hide_host_gpus = false;
+    else if (!hg.empty() && hg != "hide") GE_WARN("config", "GPUEMU_HOST_GPUS=%s inconnu (hide|show) : hide", hg.c_str());
+  }
   c.nvidia_driver_version = env_str("GPUEMU_NVIDIA_DRIVER", c.nvidia_driver_version);
   c.cuda_driver_version = (int)env_long("GPUEMU_CUDA_DRIVER_VERSION", c.cuda_driver_version);
 
@@ -120,7 +126,8 @@ State* build_state() {
   for (auto& n : raw_list_dir("/sys/class/drm")) {
     int k;
     if (sscanf(n.c_str(), "card%d", &k) == 1 && n.find('-') == std::string::npos) used_card.insert(k);
-    if (sscanf(n.c_str(), "renderD%d", &k) == 1) used_render.insert(k);
+    // Nœuds de rendu réels masqués : les GPU émulés prennent leur place (renderD128...).
+    if (sscanf(n.c_str(), "renderD%d", &k) == 1 && !c.hide_host_gpus) used_render.insert(k);
   }
 
   int next_bus = 1, next_card = 0, next_render = 128;

@@ -112,6 +112,26 @@ if [[ -f /usr/include/xf86drm.h ]] && command -v cc >/dev/null && pkg-config --e
     || ko "compilation de drm_list.c"
 fi
 
+echo "== vrais GPU masqués (GPUEMU_HOST_GPUS)"
+# Vue réelle (sans preload) : contrôleurs d'affichage PCI et nœuds de rendu de la machine
+REAL_VGA=$(for d in /sys/bus/pci/devices/*; do [[ $(cat "$d/class" 2>/dev/null) == 0x03* ]] && basename "$d"; done)
+REAL_RENDER=$(ls /dev/dri 2>/dev/null | grep -c '^renderD')
+expect_eq "nœuds de rendu : GPU émulés seuls, à partir de renderD128" "renderD128 renderD129 renderD130 renderD131" \
+  bash -c 'echo $(ls /dev/dri | grep ^renderD)'
+expect_eq "renderD128 = premier GPU émulé (NVIDIA)" "0x10de" cat /sys/class/drm/renderD128/device/vendor
+expect_eq "lspci : seulement les 4 GPU émulés" "4" bash -c "lspci -n | grep -cE ' 03[0-9a-f]{2}: '"
+expect_not "by-path : aucun nœud de rendu réel" "$(echo $REAL_VGA | sed 's/ /|/g;s/^$/^$/')-render" ls /dev/dri/by-path
+if [[ -n "$REAL_VGA" ]]; then
+  first=$(head -1 <<<"$REAL_VGA")
+  expect "fiche PCI du vrai GPU masquée ($first)" 'No such file|Aucun fichier' ls "/sys/bus/pci/devices/$first"
+  expect "création impossible sous une entrée masquée" 'No such file|Aucun fichier' touch "/sys/bus/pci/devices/$first/x"
+  expect "GPUEMU_HOST_GPUS=show : vrai GPU visible" "$first" env GPUEMU_HOST_GPUS=show ls /sys/bus/pci/devices
+  expect_eq "GPUEMU_HOST_GPUS=show : vrais nœuds de rendu en plus" "$((4 + REAL_RENDER))" \
+    env GPUEMU_HOST_GPUS=show bash -c 'ls /dev/dri | grep -c ^renderD'
+else
+  echo "  (aucun vrai GPU sur cette machine : vérifications du masquage réel ignorées)"
+fi
+
 echo "== AMD KFD"
 expect_eq "nœuds KFD (0 = CPU, 1 = MI300X)" "0 1" bash -c 'echo $(ls /sys/class/kfd/kfd/topology/nodes)'
 expect "gfx_target_version 90402" '^gfx_target_version 90402$' cat /sys/class/kfd/kfd/topology/nodes/1/properties

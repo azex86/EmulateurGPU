@@ -42,6 +42,7 @@ struct VNode {
   int parent = -1, first_child = -1, next_sibling = -1;
   bool merge = false;               // répertoire réel fusionné
   bool has_dev_child = false;       // contient un CharDev (correction de d_type)
+  bool has_hidden_child = false;    // contient une entrée réelle masquée (sautée par readdir)
   uint64_t ino = 0;                 // inode du fichier dans l'arbre factice (CharDev) ou pseudo-inode
   fakefs::NodeType type() const { return n ? n->type : fakefs::NodeType::Dir; }
 };
@@ -49,6 +50,7 @@ struct VNode {
 struct Index {
   fakefs::Tree tree;
   std::string root;                 // racine de l'arbre sur disque
+  std::string hidden_root;          // root + "/.gpuemu-hidden" (inexistant) : cible des entrées masquées
   std::vector<VNode> nodes;         // nodes[0] = racine "/"
   std::vector<int> table;           // adressage ouvert : index+1 (0 = vide)
   size_t mask = 0;

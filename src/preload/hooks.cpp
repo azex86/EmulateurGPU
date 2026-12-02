@@ -52,6 +52,7 @@ struct MergeDir {
   int pos;
   bool real_done;
   bool patch_dev;      // dossier émulé contenant des CharDev : d_type corrigé
+  bool skip_hidden;    // dossier réel contenant des entrées masquées (vrais GPU)
   struct dirent64 ent;
 };
 
@@ -127,6 +128,7 @@ unsigned char dtype_of(const vfs::VNode& v) {
     case fakefs::NodeType::File: return DT_REG;
     case fakefs::NodeType::Symlink: return DT_LNK;
     case fakefs::NodeType::CharDev: return DT_CHR;
+    case fakefs::NodeType::Hidden: return DT_UNKNOWN;
   }
   return DT_UNKNOWN;
 }
@@ -141,12 +143,13 @@ void setup_dir(DIR* d, vfs::Cls cls, int node) {
     MergeDir tmp;
     tmp.nextras = 0;
     for (int c = vn.first_child; c >= 0 && tmp.nextras < 256; c = ix.nodes[(size_t)c].next_sibling) {
+      if (ix.nodes[(size_t)c].type() == fakefs::NodeType::Hidden) continue;
       struct stat st;
       // N'ajoute que les entrées absentes du vrai répertoire.
       if (syscall(SYS_newfstatat, dfd, ix.nodes[(size_t)c].name, &st, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT)
         tmp.extras[tmp.nextras++] = c;
     }
-    if (tmp.nextras == 0) return;
+    if (tmp.nextras == 0 && !vn.has_hidden_child) return;
     auto* m = (MergeDir*)malloc(sizeof(MergeDir));
     if (!m) return;
     memcpy(m->extras, tmp.extras, sizeof(int) * (size_t)tmp.nextras);
@@ -156,6 +159,7 @@ void setup_dir(DIR* d, vfs::Cls cls, int node) {
     m->pos = 0;
     m->real_done = false;
     m->patch_dev = false;
+    m->skip_hidden = vn.has_hidden_child;
     if (!mdir_insert(m)) free(m);
   } else if (cls == vfs::C_FAKE && vn.has_dev_child) {
     auto* m = (MergeDir*)malloc(sizeof(MergeDir));
@@ -166,8 +170,18 @@ void setup_dir(DIR* d, vfs::Cls cls, int node) {
     m->pos = 0;
     m->real_done = false;
     m->patch_dev = true;
+    m->skip_hidden = false;
     if (!mdir_insert(m)) free(m);
   }
+}
+
+// Entrée réelle masquée (vrai GPU) parmi les enfants du nœud ?
+bool is_hidden_child(int node, const char* name) {
+  const vfs::Index& ix = *vfs::g_idx;
+  for (int c = ix.nodes[(size_t)node].first_child; c >= 0; c = ix.nodes[(size_t)c].next_sibling)
+    if (ix.nodes[(size_t)c].type() == fakefs::NodeType::Hidden && strcmp(ix.nodes[(size_t)c].name, name) == 0)
+      return true;
+  return false;
 }
 
 struct dirent64* merged_next(MergeDir* m) {
@@ -176,6 +190,7 @@ struct dirent64* merged_next(MergeDir* m) {
     int saved = errno;
     errno = 0;
     struct dirent64* r = REAL(readdir64)(m->dir);
+    while (r && m->skip_hidden && is_hidden_child(m->node, r->d_name)) r = REAL(readdir64)(m->dir);
     if (r) {
       errno = saved;
       if (m->patch_dev && r->d_type == DT_REG) {

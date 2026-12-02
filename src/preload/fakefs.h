@@ -34,6 +34,7 @@ enum class NodeType : uint8_t {
   File,     // fichier ordinaire (attribut sysfs, fichier procfs...)
   Symlink,  // lien symbolique (cible relative, résolue DANS l'arbre factice)
   CharDev,  // périphérique caractère : fichier vide sur disque, stat() corrigé par le preload
+  Hidden,   // entrée réelle masquée (vrai GPU) : rien sur disque, ENOENT, absente des listes
 };
 
 // Contenu recalculé à chaque ouverture (servi via memfd par le preload).

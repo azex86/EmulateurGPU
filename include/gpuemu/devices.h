@@ -48,6 +48,11 @@ struct EmuConfig {
   std::string gpus_spec;         // spécification brute
   std::vector<std::string> errors;
   int worker_threads = 0;        // GPUEMU_THREADS (0 = nombre de cœurs)
+  // GPUEMU_HOST_GPUS=hide (défaut) : les nœuds de rendu DRM (/dev/dri/renderD*) et les
+  // fiches PCI des vrais GPU sont masqués, les GPU émulés sont numérotés à partir de
+  // renderD128 ; les nœuds d'affichage (cardN) restent visibles (KMS, compositeur).
+  // GPUEMU_HOST_GPUS=show : les vrais GPU restent visibles à côté des GPU émulés.
+  bool hide_host_gpus = true;
   std::string nvidia_driver_version = "580.95.05";
   int cuda_driver_version = 13000;      // cuDriverGetVersion()
   std::string rocm_version = "7.1.0";

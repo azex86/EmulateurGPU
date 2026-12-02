@@ -70,6 +70,10 @@ class Builder {
     n.dyn_device = (int16_t)dev;
     return n;
   }
+  // Entrée réelle masquée (rien sur disque) ; sans effet si le chemin est déjà émulé.
+  void hidden(const std::string& p) {
+    if (!has(p)) add(p, NodeType::Hidden);
+  }
   bool has(const std::string& p) const { return m_.count(p) != 0; }
 
   void finish(Tree& t) {
@@ -1145,6 +1149,52 @@ const char* driver_name_for(int device_index) {
   return "";
 }
 
+// ---------------------------------------------------------------------------
+// Vrais GPU masqués (GPUEMU_HOST_GPUS=hide, par défaut)
+// ---------------------------------------------------------------------------
+// Les nœuds de rendu DRM (calcul, VA-API, EGL...) et les fiches PCI des vrais GPU
+// disparaissent : le processus ne voit que les GPU émulés, comme sur une machine qui
+// ne posséderait qu'eux (CUDA, NVML, OpenCL et Vulkan les masquent déjà). Les nœuds
+// d'affichage (cardN) restent visibles : le compositeur et les outils KMS (capture
+// d'écran) en ont besoin, et ils ne donnent accès à aucun moyen de calcul.
+// Appelé après la génération des GPU émulés : un chemin déjà émulé (ex. renderD128
+// repris par un GPU émulé) n'est pas masqué.
+void gen_hide_host(Builder& b) {
+  for (auto& n : rawio::list_dir("/dev/dri")) {
+    int k;
+    if (sscanf(n.c_str(), "renderD%d", &k) == 1) b.hidden("/dev/dri/" + n);
+  }
+  for (auto& n : rawio::list_dir("/dev/dri/by-path"))
+    if (n.size() > 7 && n.compare(n.size() - 7, 7, "-render") == 0) b.hidden("/dev/dri/by-path/" + n);
+  for (auto& n : rawio::list_dir("/sys/class/drm")) {
+    int k;
+    if (sscanf(n.c_str(), "renderD%d", &k) != 1) continue;
+    b.hidden("/sys/class/drm/" + n);
+    b.hidden(format("/sys/dev/char/226:%d", k));
+  }
+  // Fiches PCI des contrôleurs d'affichage (classe 0x03xxxx) et liens de leur pilote
+  for (auto& n : rawio::list_dir("/sys/bus/pci/devices")) {
+    const std::string dev = "/sys/bus/pci/devices/" + n;
+    std::string cls;
+    if (b.has(dev) || !rawio::read_file((dev + "/class").c_str(), cls) || cls.compare(0, 4, "0x03") != 0) continue;
+    b.hidden(dev);
+    char drv[256];
+    long l = syscall(SYS_readlinkat, AT_FDCWD, (dev + "/driver").c_str(), drv, sizeof drv - 1);
+    if (l > 0) {
+      drv[l] = 0;
+      const char* name = strrchr(drv, '/');
+      name = name ? name + 1 : drv;
+      if (*name) b.hidden(std::string("/sys/bus/pci/drivers/") + name + "/" + n);
+    }
+  }
+  // NVIDIA propriétaire : /dev/nvidiaN et /proc/driver/nvidia/gpus/<bdf> réels
+  for (auto& n : rawio::list_dir("/dev")) {
+    if (n.size() > 6 && n.compare(0, 6, "nvidia") == 0 && n.find_first_not_of("0123456789", 6) == std::string::npos)
+      b.hidden("/dev/" + n);
+  }
+  for (auto& n : rawio::list_dir("/proc/driver/nvidia/gpus")) b.hidden("/proc/driver/nvidia/gpus/" + n);
+}
+
 bool build_tree(Tree& out, std::string* err) {
   const auto& devs = emu_devices();
   if (devs.empty()) {
@@ -1198,6 +1248,7 @@ bool build_tree(Tree& out, std::string* err) {
     gen_kfd(b, h, amd);
   }
   gen_modules(b, h, any_nv, any_amd, intel_drivers);
+  if (emu_config().hide_host_gpus) gen_hide_host(b);
 
   b.finish(out);
 

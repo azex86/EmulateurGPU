@@ -220,6 +220,8 @@ namespace {
 bool write_node(const std::string& root, const Node& n, std::string* err) {
   std::string full = root + n.path;
   switch (n.type) {
+    case NodeType::Hidden:
+      return true;  // rien sur disque : le preload répond ENOENT
     case NodeType::Dir:
       if (syscall(SYS_mkdirat, AT_FDCWD, full.c_str(), 0755) != 0 && errno != EEXIST) {
         if (err) *err = "mkdir " + full + " : " + strerror(errno);
