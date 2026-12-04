@@ -334,3 +334,9 @@ sont ignorés si torch est absent.
 Détection des lectures non initialisées (initcheck), `wmma`, interpréteur d'ISA AMDGPU (binaires
 HIP natifs), SPIR-V / Level Zero pour Intel, compilation JIT du PTX vers le CPU (LLVM)
 pour gagner un ou deux ordres de grandeur en vitesse.
+
+## Licence
+
+[MIT](LICENSE). NVIDIA, CUDA, AMD, ROCm, HIP, Intel, OpenCL et Vulkan sont des marques de
+leurs propriétaires respectifs ; gpuemu n'est affilié à aucun d'eux. Les en-têtes de
+`share/` sont des réécritures compatibles, pas des copies des SDK officiels.
